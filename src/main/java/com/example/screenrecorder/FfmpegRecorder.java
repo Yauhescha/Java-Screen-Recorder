@@ -15,13 +15,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class FfmpegRecorder {
-    private static final Pattern START_TIME_PATTERN =
-            Pattern.compile("\\bstart:\\s*(-?\\d+(?:\\.\\d+)?)");
     private static final Pattern FRAME_PATTERN = Pattern.compile("\\bframe=\\s*(\\d+)");
     private static final Pattern FPS_PATTERN = Pattern.compile("\\bfps=\\s*([0-9]+(?:\\.[0-9]+)?)");
     private static final Pattern DROP_PATTERN = Pattern.compile("\\bdrop=\\s*(\\d+)");
 
-    private Process process;
+    private volatile Process process;
     private BufferedWriter processInput;
     private final List<AudioPcmSource> audioSources = new ArrayList<>();
     private final MicrophoneService microphoneService = new MicrophoneService();
@@ -93,8 +91,9 @@ public final class FfmpegRecorder {
                 try (var reader = launchedProcess.inputReader(StandardCharsets.UTF_8)) {
                     String line;
                     while ((line = reader.readLine()) != null) {
+                        if (process != launchedProcess) break;
+                        timeline.acceptLogLine(line);
                         log.accept(line);
-                        parseVideoStart(line, timeline, log);
                         parseStats(line);
                         if (!established.get()) {
                             String fatal = startupFailureFromLine(line);
@@ -111,7 +110,7 @@ public final class FfmpegRecorder {
             Thread watcher = new Thread(() -> {
                 try {
                     int exit = launchedProcess.waitFor();
-                    if (!stopping && established.get() && exit != 0) {
+                    if (process == launchedProcess && !stopping && established.get()) {
                         String message = "FFmpeg stopped unexpectedly (exit " + exit + "). " +
                                 "The current MKV segment was kept for recovery.";
                         log.accept("WARNING: " + message);
@@ -208,22 +207,7 @@ public final class FfmpegRecorder {
 
     public RecordingStats lastStats() { return lastStats; }
 
-    private void parseVideoStart(String line, CaptureTimeline timeline, Consumer<String> log) {
-        if (timeline.hasExactVideoStart()) return;
-        Matcher matcher = START_TIME_PATTERN.matcher(line);
-        while (matcher.find()) {
-            try {
-                double seconds = Double.parseDouble(matcher.group(1));
-                if (timeline.trySetVideoStartSeconds(seconds)) {
-                    log.accept("Automatic A/V sync: first gdigrab frame timestamp detected.");
-                    return;
-                }
-            } catch (NumberFormatException ignored) {
-            }
-        }
-    }
-
-    private List<String> buildCommand(RecorderConfig c, List<AudioPcmSource> sources) {
+    static List<String> buildCommand(RecorderConfig c, List<AudioPcmSource> sources) {
         List<String> cmd = new ArrayList<>();
         cmd.add(c.ffmpegPath());
         cmd.add("-y");
@@ -304,6 +288,8 @@ public final class FfmpegRecorder {
             webcamInputIndex = nextInputIndex++;
             cmd.add("-thread_queue_size"); cmd.add("8");
             if (c.webcamInputUrl() != null && !c.webcamInputUrl().isBlank()) {
+                addRawInputOptions(cmd);
+                cmd.add("-use_wallclock_as_timestamps"); cmd.add("1");
                 cmd.add("-f"); cmd.add("rawvideo");
                 cmd.add("-pixel_format"); cmd.add("bgr24");
                 cmd.add("-video_size"); cmd.add(c.webcamInputWidth() + "x" + c.webcamInputHeight());
@@ -321,6 +307,7 @@ public final class FfmpegRecorder {
         for (AudioPcmSource source : sources) {
             audioInputIndexes.add(nextInputIndex++);
             cmd.add("-thread_queue_size"); cmd.add("64");
+            addRawInputOptions(cmd);
             cmd.add("-f"); cmd.add("s16le");
             cmd.add("-ar"); cmd.add(String.valueOf(source.sampleRate()));
             cmd.add("-ac"); cmd.add(String.valueOf(source.channels()));
@@ -337,18 +324,13 @@ public final class FfmpegRecorder {
 
         if (screenInputCount == 1) {
             if (directHardwareVideo) {
-                // Keep D3D11 frames on the GPU, but rebuild timestamps from the
-                // sequential frame number. Some Windows/NVIDIA combinations pause
-                // the DDA producer while NVENC initializes, leaving a multi-second
-                // wall-clock PTS gap at the beginning even though no useful frames
-                // were produced during that gap. setpts is metadata-only, so the
-                // D3D11 frame itself stays on the GPU.
-                filters.add("[0:v]setpts=N/(" + c.fps() + "*TB)[screenDda]");
-                videoMap = "[screenDda]";
+                // FFmpeg already subtracts the input start. Keep native frame
+                // intervals and let NVENC consume D3D11 surfaces directly.
+                videoMap = "0:v:0";
             } else {
                 screenBase = "screenBase";
                 String prefix = hardwareScreenInput
-                        ? "[0:v]hwdownload,format=bgra,setpts=N/(" + c.fps() + "*TB),"
+                        ? "[0:v]hwdownload,format=bgra,setpts=PTS-STARTPTS,"
                         : "[0:v]setpts=PTS-STARTPTS,";
                 filters.add(prefix + "pad=ceil(iw/2)*2:ceil(ih/2)*2[" + screenBase + "]");
                 videoMap = "[" + screenBase + "]";
@@ -365,7 +347,7 @@ public final class FfmpegRecorder {
                 java.awt.Rectangle b = screenRects.get(i);
                 String label = "screen" + i;
                 String chain = hardwareScreenInput
-                        ? "[" + i + ":v]hwdownload,format=bgra,setpts=N/(" + c.fps() + "*TB)[" + label + "]"
+                        ? "[" + i + ":v]hwdownload,format=bgra,setpts=PTS-STARTPTS[" + label + "]"
                         : "[" + i + ":v]setpts=PTS-STARTPTS[" + label + "]";
                 filters.add(chain);
                 inputs.append("[").append(label).append("]");
@@ -516,15 +498,21 @@ public final class FfmpegRecorder {
             cmd.add("-ar"); cmd.add("48000");
         }
 
-        // The capture source already owns frame pacing (`framerate` on DDA/GDI).
-        // Do not run a second CFR conversion here: output `-r` duplicates/drops frames
-        // immediately before encoding and can turn an overloaded 30 fps capture into
-        // a nominal 60 fps stream made of repeated frames. Preserve source timestamps.
-        cmd.add("-fps_mode"); cmd.add("passthrough");
+        // Keep elapsed time even under load. VFR discards collisions on the
+        // encoder clock instead of writing duplicate PTS or renumbering frames.
+        cmd.add("-enc_time_base:v"); cmd.add("1:" + c.fps());
+        cmd.add("-fps_mode:v"); cmd.add("vfr");
         cmd.add("-flush_packets"); cmd.add("1");
         cmd.add("-f"); cmd.add("matroska");
         cmd.add(c.outputFile().toAbsolutePath().toString());
         return cmd;
+    }
+
+    private static void addRawInputOptions(List<String> cmd) {
+        // The raw format, sample rate/channel count or dimensions are known.
+        // Reading seconds of samples here blocks opening subsequent inputs.
+        cmd.add("-probesize"); cmd.add("32");
+        cmd.add("-analyzeduration"); cmd.add("1");
     }
 
     private static void addDdaInput(List<String> cmd, int outputIndex, int offsetX, int offsetY,
@@ -535,7 +523,11 @@ public final class FfmpegRecorder {
                 ":video_size=" + width + "x" + height +
                 ":offset_x=" + Math.max(0, offsetX) +
                 ":offset_y=" + Math.max(0, offsetY) +
-                ":dup_frames=1";
+                ":dup_frames=1" +
+                // DDA starts at a relative PTS. Sample wall time exactly once,
+                // inside lavfi on the first frame, before probing or opening PCM.
+                // All subsequent deltas stay on DDA's monotonic clock.
+                ",setpts='PTS-STARTPTS+if(eq(N,0),st(0,round(time(0)/TB)),ld(0))'";
         cmd.add("-f"); cmd.add("lavfi");
         cmd.add("-i"); cmd.add(source);
     }
@@ -598,7 +590,7 @@ public final class FfmpegRecorder {
 
     public boolean isMicrophoneMuted() { return microphoneMuted; }
 
-    private void addCpuSettings(List<String> cmd, int qualityPercent, int fps) {
+    private static void addCpuSettings(List<String> cmd, int qualityPercent, int fps) {
         int crf = qualityToCrf(qualityPercent);
         cmd.add("-c:v"); cmd.add("libx264");
 
@@ -612,7 +604,7 @@ public final class FfmpegRecorder {
         cmd.add("-pix_fmt"); cmd.add("yuv420p");
     }
 
-    private void addNvencSettings(List<String> cmd, int qualityPercent, boolean hardwareFrames) {
+    private static void addNvencSettings(List<String> cmd, int qualityPercent, boolean hardwareFrames) {
         cmd.add("-c:v"); cmd.add("h264_nvenc");
         cmd.add("-gpu"); cmd.add("any");
         if (!hardwareFrames) {

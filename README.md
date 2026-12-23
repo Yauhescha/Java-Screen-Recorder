@@ -1,4 +1,4 @@
-# Java Screen Recorder 0.11.1
+# Java Screen Recorder 0.11.6
 
 
 ## 0.11.1 updater compatibility fix
@@ -169,3 +169,20 @@ The recorder also stays in **STARTING** until FFmpeg has emitted stable encoded 
 `Auto (NVENC if available)` is conservative: NVENC is used only when FFmpeg successfully completes a real one-frame hardware encode. If FFmpeg lists `h264_nvenc` but the NVIDIA driver/GPU is unavailable (for example `Cannot load nvcuda.dll`), Auto uses CPU H.264. A manually forced NVENC attempt is also watched during startup and automatically retried with CPU H.264 if initialization fails.
 
 This is especially important on PCs that have a full FFmpeg build containing `h264_nvenc` but do not have a working NVIDIA GPU/driver.
+
+## 0.11.6 audio/video synchronization
+
+Screen capture time is anchored before audio inputs are opened. Audio is aligned to
+that point and the capture clocks account for silence and device timing. Video
+keeps elapsed time when frames are dropped. Screen input timestamps are estimated
+when the capture backend does not expose a wall-clock timestamp. Hardware and
+driver latency can still affect alignment.
+
+For a quick check, record a visible click with a matching sound, pause and resume,
+then compare both events near the start and end. Repeat with system audio and
+microphone enabled. Existing recordings cannot recover missing frames.
+
+The standalone synchronization checks run after compilation with
+`java -cp target/test-classes;target/classes com.example.screenrecorder.SyncRegression`
+on Windows after `mvn test-compile`. Windows capture and NVENC require testing on
+the target hardware.

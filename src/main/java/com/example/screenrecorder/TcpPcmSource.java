@@ -11,6 +11,7 @@ import java.util.function.Consumer;
 abstract class TcpPcmSource implements AudioPcmSource {
     protected volatile boolean running;
     protected ServerSocket serverSocket;
+    private volatile Socket connectedClient;
     protected Thread captureWorker;
     protected Thread senderWorker;
     protected TimedPcmBuffer pcmBuffer;
@@ -18,7 +19,7 @@ abstract class TcpPcmSource implements AudioPcmSource {
     @Override
     public void prepare() throws Exception {
         if (serverSocket == null || serverSocket.isClosed()) {
-            serverSocket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+            serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         }
     }
 
@@ -30,14 +31,16 @@ abstract class TcpPcmSource implements AudioPcmSource {
             try (Socket socket = serverSocket.accept();
                  BufferedOutputStream out = new BufferedOutputStream(socket.getOutputStream(), 64 * 1024)) {
 
-                long videoStart = timeline.awaitVideoStartNanos(5, TimeUnit.SECONDS);
-                if (!timeline.hasExactVideoStart()) {
-                    log.accept(sourceName + ": FFmpeg video timestamp was not reported; using process-launch fallback");
-                }
-
-                pcmBuffer.streamAlignedTo(videoStart, out, () -> running, log, sourceName);
+                connectedClient = socket;
+                if (!running) return;
+                socket.setTcpNoDelay(true);
+                CaptureTimeline.Anchor start = timeline.audioAnchor();
+                log.accept(sourceName + " sync from " + start.source());
+                pcmBuffer.streamAlignedTo(start.epochNanos(), out, () -> running, log, sourceName);
             } catch (Exception e) {
                 if (running) log.accept(sourceName + " sender error: " + e.getMessage());
+            } finally {
+                connectedClient = null;
             }
         }, sourceName.toLowerCase().replace(' ', '-') + "-sender");
         senderWorker.setDaemon(true);
@@ -56,6 +59,10 @@ abstract class TcpPcmSource implements AudioPcmSource {
     }
 
     protected void closeServer() {
+        Socket client = connectedClient;
+        if (client != null) {
+            try { client.close(); } catch (IOException ignored) {}
+        }
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (IOException ignored) {}
         }

@@ -37,6 +37,7 @@ final class WasapiLoopbackPcmSource extends TcpPcmSource {
     private static final int AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000;
     private static final int AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000;
     private static final int AUDCLNT_BUFFERFLAGS_SILENT = 0x00000002;
+    private static final int AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR = 0x00000004;
 
     private static final Guid CLSID_MMDEVICE_ENUMERATOR = Guid.of("BCDE0395-E52F-467C-8E3D-C4579291692E");
     private static final Guid IID_IMMDEVICE_ENUMERATOR = Guid.of("A95664D2-9614-4F35-A746-DE8DB63617E6");
@@ -114,61 +115,48 @@ final class WasapiLoopbackPcmSource extends TcpPcmSource {
             check("IAudioClient.Start", audioClient.invokeInt(10));
             clientStarted = true;
 
+            PcmClock clock = new PcmClock(RATE, System.nanoTime());
             long captureStartEpochNs = CaptureTimeline.epochNanosNow();
             pcmBuffer.markCaptureStarted(captureStartEpochNs);
             log.accept("System audio armed before video start: Windows default playback via WASAPI loopback (48 kHz stereo)");
 
-            byte[] silence10ms = new byte[RATE / 100 * BYTES_PER_FRAME];
-            long lastWriteNs = System.nanoTime();
+            IntByReference nextFrames = new IntByReference();
+            PointerByReference dataRef = new PointerByReference();
+            IntByReference framesRef = new IntByReference();
+            IntByReference flagsRef = new IntByReference();
+            LongByReference qpcPos = new LongByReference();
 
             while (running) {
-                IntByReference nextFrames = new IntByReference();
-                int sizeHr = captureClient.invokeInt(5, nextFrames);
-                if (failed(sizeHr)) {
-                    throw new IllegalStateException(hr("IAudioCaptureClient.GetNextPacketSize", sizeHr));
-                }
-
-                boolean wrote = false;
-                while (nextFrames.getValue() > 0 && running) {
-                    PointerByReference dataRef = new PointerByReference();
-                    IntByReference framesRef = new IntByReference();
-                    IntByReference flagsRef = new IntByReference();
-                    LongByReference devicePos = new LongByReference();
-                    LongByReference qpcPos = new LongByReference();
-
-                    check("IAudioCaptureClient.GetBuffer",
-                            captureClient.invokeInt(3, dataRef, framesRef, flagsRef, devicePos, qpcPos));
-
-                    int frames = framesRef.getValue();
-                    int bytes = frames * BYTES_PER_FRAME;
-                    if (frames > 0) {
-                        if ((flagsRef.getValue() & AUDCLNT_BUFFERFLAGS_SILENT) != 0
-                                || dataRef.getValue() == null) {
-                            pcmBuffer.appendSilenceFrames(frames);
-                            levelTracker.silence();
-                        } else {
-                            byte[] pcm = dataRef.getValue().getByteArray(0, bytes);
-                            levelTracker.accept(pcm, bytes);
-                            pcmBuffer.append(pcm, bytes);
-                        }
+                check("IAudioCaptureClient.GetNextPacketSize", captureClient.invokeInt(5, nextFrames));
+                if (nextFrames.getValue() == 0) {
+                    int missing = clock.idle(System.nanoTime());
+                    if (missing > 0) {
+                        pcmBuffer.appendSilenceFrames(missing);
+                        levelTracker.silence();
                     }
+                    Thread.sleep(5);
+                    continue;
+                }
 
+                check("IAudioCaptureClient.GetBuffer",
+                        captureClient.invokeInt(3, dataRef, framesRef, flagsRef, Pointer.NULL, qpcPos));
+                int frames = framesRef.getValue();
+                if (frames == 0) continue;
+                long now = System.nanoTime();
+                int flagsRead = flagsRef.getValue();
+                long qpc = (flagsRead & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) == 0 ? qpcPos.getValue() : 0;
+                byte[] pcm = null;
+                try {
+                    if ((flagsRead & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && dataRef.getValue() != null) {
+                        pcm = dataRef.getValue().getByteArray(0, frames * BYTES_PER_FRAME);
+                    }
+                } finally {
+                    // Do not hold a native packet while waiting on Java or FFmpeg.
                     check("IAudioCaptureClient.ReleaseBuffer", captureClient.invokeInt(4, frames));
-                    wrote = true;
-                    lastWriteNs = System.nanoTime();
-
-                    check("IAudioCaptureClient.GetNextPacketSize", captureClient.invokeInt(5, nextFrames));
                 }
-
-                // Keep the exact v2 behavior that already worked on the user's machine:
-                // some loopback endpoints stop emitting packets while completely silent.
-                if (!wrote && System.nanoTime() - lastWriteNs >= 10_000_000L) {
-                    pcmBuffer.append(silence10ms, silence10ms.length);
-                    levelTracker.silence();
-                    lastWriteNs = System.nanoTime();
-                }
-
-                Thread.sleep(5);
+                if (pcm == null) levelTracker.silence();
+                else levelTracker.accept(pcm, pcm.length);
+                pcmBuffer.appendPacket(pcm, frames, clock.packet(frames, now, qpc, 0));
             }
         } catch (Exception e) {
             pcmBuffer.markStartupFailure(e);

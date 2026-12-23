@@ -18,7 +18,6 @@ final class TimedPcmBuffer {
     private static final int MAX_QUEUED_CHUNKS = 4096;
 
     private final int sampleRate;
-    private final int channels;
     private final int bytesPerFrame;
     private final BlockingQueue<Chunk> chunks = new ArrayBlockingQueue<>(MAX_QUEUED_CHUNKS);
     private final AtomicLong nextFrame = new AtomicLong();
@@ -30,7 +29,6 @@ final class TimedPcmBuffer {
     TimedPcmBuffer(int sampleRate, int channels) {
         if (sampleRate <= 0 || channels <= 0) throw new IllegalArgumentException("Invalid PCM format");
         this.sampleRate = sampleRate;
-        this.channels = channels;
         this.bytesPerFrame = channels * 2; // s16le
     }
 
@@ -61,12 +59,27 @@ final class TimedPcmBuffer {
         return captureStartEpochNanos;
     }
 
+    void appendPacket(byte[] data, int frames, int adjustment) throws InterruptedException {
+        if (adjustment > 0) {
+            if (adjustment == 1 && data != null) append(data, bytesPerFrame);
+            else appendSilenceFrames(adjustment);
+        }
+        int skip = Math.max(0, -adjustment);
+        if (skip >= frames) return;
+        if (data == null) appendSilenceFrames(frames - skip);
+        else append(data, skip * bytesPerFrame, (frames - skip) * bytesPerFrame);
+    }
+
     void append(byte[] data, int length) throws InterruptedException {
+        append(data, 0, length);
+    }
+
+    private void append(byte[] data, int offset, int length) throws InterruptedException {
         if (length <= 0) return;
         int aligned = length - (length % bytesPerFrame);
         if (aligned <= 0) return;
 
-        byte[] copy = Arrays.copyOf(data, aligned);
+        byte[] copy = Arrays.copyOfRange(data, offset, offset + aligned);
         long frames = aligned / bytesPerFrame;
         long firstFrame = nextFrame.getAndAdd(frames);
         chunks.put(new Chunk(firstFrame, frames, copy));
@@ -77,9 +90,10 @@ final class TimedPcmBuffer {
         int remaining = frames;
         // 20 ms chunks keep latency low and allocations bounded.
         int maxFrames = Math.max(1, sampleRate / 50);
+        byte[] zeros = new byte[Math.min(remaining, maxFrames) * bytesPerFrame];
         while (remaining > 0) {
             int n = Math.min(remaining, maxFrames);
-            append(new byte[n * bytesPerFrame], n * bytesPerFrame);
+            append(zeros, n * bytesPerFrame);
             remaining -= n;
         }
     }
@@ -97,12 +111,19 @@ final class TimedPcmBuffer {
         long deltaNanos = videoStartEpochNanos - start;
         long targetFrame = deltaNanos <= 0
                 ? 0
-                : Math.round(deltaNanos * sampleRate / 1_000_000_000d);
+                : Math.round(deltaNanos * (sampleRate / 1_000_000_000d));
 
         long trimMs = Math.max(0L, Math.round(targetFrame * 1000d / sampleRate));
         if (deltaNanos < 0) {
-            log.accept(sourceName + ": capture started " + Math.round(-deltaNanos / 1_000_000d)
-                    + " ms after video; starting from first available sample");
+            long pad = Math.round(-deltaNanos * (sampleRate / 1_000_000_000d));
+            log.accept(sourceName + ": padding late capture by " + Math.round(-deltaNanos / 1_000_000d) + " ms");
+            byte[] silence = new byte[Math.max(1, sampleRate / 50) * bytesPerFrame];
+            while (pad > 0 && running.getAsBoolean()) {
+                int frames = (int) Math.min(pad, silence.length / bytesPerFrame);
+                out.write(silence, 0, frames * bytesPerFrame);
+                pad -= frames;
+            }
+            out.flush();
         } else {
             log.accept(sourceName + ": automatic pre-roll trim " + trimMs + " ms");
         }

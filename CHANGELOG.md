@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.6
+
+- Align audio pre-roll to the first screen frame without waiting for a missing timestamp.
+- Preserve elapsed screen time under load and discard duplicate video timestamps.
+- Track loopback silence and microphone clock drift using elapsed time and sample counts.
+- Remove redundant desktop pre-warming and add synchronization regression checks.
+
 ## 0.11.5
 
 - Fixed multi-second frozen frames at the beginning of Desktop Duplication/NVENC recordings by normalizing DDA timestamps from frame sequence numbers.

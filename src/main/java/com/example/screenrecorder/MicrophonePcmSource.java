@@ -102,6 +102,7 @@ final class MicrophonePcmSource extends TcpPcmSource {
                 captureStarted = true;
                 lastPcmNanos = System.nanoTime();
 
+                PcmClock clock = new PcmClock(sampleRate(), System.nanoTime());
                 long started = CaptureTimeline.epochNanosNow();
                 pcmBuffer.markCaptureStarted(started);
                 log.accept("Microphone armed before video start: " + device +
@@ -121,12 +122,10 @@ final class MicrophonePcmSource extends TcpPcmSource {
                     if (n > 0) {
                         lastPcmNanos = System.nanoTime();
                         levelTracker.accept(buffer, n);
-                        if (muted) {
-                            byte[] silence = new byte[n];
-                            pcmBuffer.append(silence, n);
-                        } else {
-                            pcmBuffer.append(buffer, n);
-                        }
+                        int frames = n / bytesPerFrame;
+                        int backlog = Math.max(0, line.available() / bytesPerFrame);
+                        int adjustment = clock.packet(frames, lastPcmNanos, 0, backlog);
+                        pcmBuffer.appendPacket(muted ? null : buffer, frames, adjustment);
                     }
                 }
             } catch (Exception e) {
